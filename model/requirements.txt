@@ -1,0 +1,32 @@
+# ==========================================
+# 1. 核心大模型基础库 (兼容你的量化脚本)
+# ==========================================
+transformers>=4.40.0      # Qwen2.5 必须较新的 transformers
+accelerate>=0.30.0        # device_map="auto" 必备
+bitsandbytes>=0.43.1      # 4-bit (NF4) 量化核心支持
+datasets                  # HuggingFace 数据集加载
+
+# ==========================================
+# 2. 高性能推理与加速库 (RTX 3090 神器)
+# ==========================================
+optimum                   # HuggingFace 模型优化库
+peft                      # LoRA/QLoRA 微调与加载必备
+einops                    # 灵活的张量操作 (部分模型架构需要)
+vllm                      # 业界最强的高吞吐推理框架 (支持 CUDA 12+)
+# 注意：flash-attn 我们将在下面单独安装，因为它需要编译
+
+# ==========================================
+# 3. 常用 Python 科学计算与工程包
+# ==========================================
+numpy<2.0.0               # 限制 < 2.0 防止旧版本 pandas/scipy 报错
+pandas
+matplotlib
+scipy
+scikit-learn
+jupyterlab                # Jupyter 笔记本支持
+tqdm                      # 进度条
+requests                  # 网络请求
+pyyaml                    # 配置文件解析
+wandb                     # 实验指标记录 (可选)
+fastapi                   # 如果你想把模型封装成 API
+uvicorn                   # FastAPI 服务器

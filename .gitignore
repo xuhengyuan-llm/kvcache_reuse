@@ -1,0 +1,49 @@
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Python
+__pycache__/
+*.py[cod]
+*.so
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+.venv/
+venv/
+env/
+
+# Local tool state
+.continue/
+nohup.out
+nul
+
+# Experiment logs and outputs
+log/
+model/log/
+model/sensitivity_results/
+model/sensitivity_multi/
+model/kv_cache_storage/
+*.png
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.ckpt
+
+# Downloaded models and datasets
+model/datasets/
+model/qwen2.5_0.5b/
+model/qwen2.5_7b/
+model/quantized_models/
+
+# Third-party external repos kept locally for reference
+OSCAR/
+cache_blend/
+
+# Optional environment files
+.env
+.env.*
