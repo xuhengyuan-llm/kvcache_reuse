@@ -12,7 +12,7 @@ RAG 场景下 KV cache reuse 与计算压缩的研究工作区。
 - 实验结论支持 proxy 假设：小模型和大模型的敏感性排序相关稳定，适合先做 chunk-level 高敏感区域筛选。
 - 已将 CacheBlend 源码纳入本仓库的 `cache_blend/` 目录，方便直接改造和复现实验。
 - 已在 `cache_blend/vllm_blend/vllm/model_executor/models/qwen2.py` 中完成 Qwen2 CacheBlend 接入。
-- 已完成 Qwen2.5-0.5B smoke test：普通 `llm.generate()`、`collect=True` 收集 `hack_kv`、`check=True` 进入 `status=1/2` 均通过。
+- 已完成 cacheclip MVP smoke test：小模型离线生成 `proxy_indices`，大模型在 `check_layer` 做 KV merge，非 `check_layer` 直接复用各层 `old_kv`，debug 日志验证 full query 未被裁剪。
 
 ## 仓库结构
 
@@ -52,7 +52,7 @@ RAG 场景下 KV cache reuse 与计算压缩的研究工作区。
 
 `model/experiments/` 存放本地实验输出，默认不纳入版本管理。当前已完成的一批结果位于 `model/experiments/2026-06-09_sensitivity_sweep/`，其中 `result/summary_metrics.csv` 和相关图表记录了样本规模、chunk size、max length 的 sweep 结果。
 
-`cache_blend/` 是纳入本仓库管理的 CacheBlend 改造代码。我们不是从零重写 serving 系统，而是在 CacheBlend 已有的 vLLM fork 上做增量改造，复用其 chunk prefill、`old_kvs`、`status=1/2` 和 xFormers attention fusion 逻辑。
+`cache_blend/` 是纳入本仓库管理的 CacheBlend 改造代码。我们不是从零重写 serving 系统，而是在 CacheBlend 已有的 vLLM fork 上做增量改造，复用其 chunk prefill、`old_kvs` 和 xFormers attention backend，并新增 cacheclip 的 proxy/reuse 运行语义。
 
 `kv.py`、`transformer.py`、`transformers_rope.py` 是原理级演示脚本，用于理解 KV cache、Transformer 和 RoPE。
 
@@ -65,11 +65,11 @@ RAG 场景下 KV cache reuse 与计算压缩的研究工作区。
 本项目分两步验证这个思路：
 
 1. 敏感性 proxy 验证：判断 `Qwen2.5-0.5B` 是否能预测 `Qwen2.5-7B` 哪些 token/chunk 对独立编码更敏感。
-2. CacheBlend 系统接入：把 proxy 预测得到的高敏感区域接入 CacheBlend 的 `imp_indices` 选择逻辑，让大模型只重算关键位置，其余位置复用 `old_kvs`。
+2. CacheBlend 系统接入：把小模型 proxy 预测得到的高变化 token 接入 CacheBlend 的 KV reuse 路径，让大模型在 `check_layer` 重算关键位置，其余位置复用自己的 `old_kvs`。
 
-当前实验支持第一步：小模型与大模型的敏感性排序相关较稳定，尤其适合做 chunk-level 候选区域筛选。下一步是把这个 proxy selector 接入 CacheBlend，与原始 `value_new - value_old` 策略对比端到端 TTFT 和输出质量。
+当前实验支持第一步：小模型与大模型的敏感性排序相关较稳定，适合替代大模型完成 token 识别。系统侧已完成 MVP：小模型离线用 `value_new - value_old` 生成 `proxy_indices`，大模型读取这些下标执行 reuse。
 
-## CacheBlend 改造流程
+## CacheBlend 与 CacheClip 流程
 
 CacheBlend 原始流程可以概括为：
 
@@ -93,40 +93,61 @@ chunk prompts
 - `status=2`: check layer 之后的层，只对 `imp_indices` 做新 KV 计算，其余位置复用 `old_kvs`。
 - `imp_indices`: 被认为需要重算的重要 token 下标。
 
+当前 cacheclip MVP 不完全沿用 CacheBlend 的后续层 partial recompute，而是先验证“小模型替代大模型完成 token 识别”这条链路：
+
+```text
+小模型 Qwen2.5-0.5B
+  -> collect=True 构造 small_old_kvs
+  -> full prompt 在 check_layer 计算 value_new - value_old
+  -> top-k diff 最大 token + query/suffix token
+  -> 保存 proxy_indices/proxy_scores
+
+大模型 Qwen2.5-7B
+  -> collect=True 构造 large_old_kvs
+  -> check_layer 读取 proxy_indices
+  -> proxy_indices 位置使用新 KV，其余 token 使用 old_kv
+  -> 非 check_layer 直接使用该层 old_kv 作为 attention K/V
+```
+
 ## 我们在 CacheBlend 上改了什么
 
 CacheBlend 原本主要适配了 LLaMA/Mistral 路径，Qwen2/Qwen2.5 虽然可以被 vLLM 正常加载，但没有接入 CacheBlend 的运行时状态和 KV fusion 参数传递。
 
-本仓库已经在 `cache_blend/vllm_blend/vllm/model_executor/models/qwen2.py` 中完成 Qwen2 接入，改造点包括：
+本仓库已经在 `cache_blend/vllm_blend/vllm/model_executor/models/qwen2.py` 中完成 Qwen2/cacheclip 接入，改造点包括：
 
 - 在 `Qwen2Attention` 中加入 `kv_scale` 和 `hack_kv`。
 - 在 `Qwen2Attention.forward` 中接收并向下传递 `status`、`cache_fuse_metadata`、`old_kv`。
 - `collect=True` 时保存每层 `[k, v]` 到 `self_attn.hack_kv`。
-- `status in [1, 2]` 时对 `old_kv[0]` 按原始位置做 RoPE 对齐。
-- 在 `Qwen2DecoderLayer.forward` 中继续传递 CacheBlend 状态，并在 check layer 后裁剪 `residual`。
+- `status in [1, 2, 3]` 时对 `old_kv[0]` 按原始位置做 RoPE 对齐。
+- 在 `Qwen2DecoderLayer.forward` 中继续传递 cacheclip 状态，并保持 `residual` 不裁剪。
 - 在 `Qwen2Model` 中加入 `cache_fuse_metadata` 和 `old_kvs`。
-- 在 `Qwen2Model.forward` 中复用 LLaMA 路径的状态机：prefill/decode 初始化、check layer 进入 `status=1`、后续层进入 `status=2`、check layer 后裁剪 `positions`。
+- 在 `Qwen2Model.forward` 中设置 cacheclip 状态机：check layer 进入 `status=1`，非 check layer 进入 `status=3`，`positions` 不裁剪。
 
-这一步只让 Qwen2/Qwen2.5 对齐 CacheBlend 原始能力，还没有替换 `imp_indices` 的选择策略。当前 `imp_indices` 仍由 `attention/backends/xformers.py` 中的原始逻辑产生，也就是基于 check layer 的 `value_new - value_old` 差异选择 top-k。
+当前 Qwen2/Qwen2.5 已接入 cacheclip MVP，关键新增点包括：
+
+- `cacheclip_mode="proxy"`: 小模型在 `check_layer` 用 `value_new - value_old` top-k 生成 `proxy_indices`。
+- `cacheclip_mode="reuse"`: 大模型在 `check_layer` 读取离线 `proxy_indices` 做 KV merge。
+- `status=3`: 大模型非 `check_layer` 不做 diff/top-k，直接使用该层 `old_kv`。
+- `CACHECLIP_DEBUG=1`: 打印 proxy selector、reuse selector、KV merge 和 non-check old-kv reuse 的中间日志，方便验证 smoke。
 
 ## 后续改造方向
 
-下一阶段目标是把我们已有的小模型敏感性结果接进 CacheBlend：
+下一阶段目标是评估并优化 cacheclip MVP：
 
 ```text
-Qwen2.5-0.5B sensitivity score
-  -> chunk-level proxy score
-  -> 展开为 token-level proxy_indices
-  -> 写入 cache_fuse_metadata
-  -> xformers.py 使用 proxy_indices 生成 imp_indices
-  -> status=2 继续复用 CacheBlend 原本的 KV fusion
+离线 proxy + 大模型 reuse
+  -> 小规模质量/TTFT 对比实验
+  -> 与原始 CacheBlend selector 对照
+  -> selective Q/K/V projection 或 token gather
+  -> 在线 small_worker / large_worker 并行结构
 ```
 
 计划中的关键文件：
 
-- `cache_blend/example/blend.py`: 改成 Qwen2/Qwen2.5 入口，负责构造 chunks、收集 `old_kvs`、设置 `check=True`。
-- `cache_blend/vllm_blend/vllm/model_executor/models/qwen2.py`: 已完成 Qwen2 CacheBlend 状态机接入。
-- `cache_blend/vllm_blend/vllm/attention/backends/xformers.py`: 后续替换或扩展 `imp_indices` 选择逻辑，支持 proxy selector。
+- `cache_blend/example/cacheclip_generate_proxy_qwen.py`: 小模型离线 proxy 生成入口。
+- `cache_blend/example/cacheclip_run_reuse_qwen.py`: 大模型 reuse 入口。
+- `cache_blend/vllm_blend/vllm/model_executor/models/qwen2.py`: Qwen2 cacheclip 状态机和 `old_kvs` 传递。
+- `cache_blend/vllm_blend/vllm/attention/backends/xformers.py`: proxy selector、check-layer KV merge、非 check-layer old-kv direct reuse。
 
 ## 环境准备
 
@@ -137,16 +158,35 @@ cd model
 pip install -r requirements.txt
 ```
 
-CacheBlend/vLLM 改造环境需要编译本地 fork：
+CacheBlend/vLLM 改造环境使用服务器上的 conda 环境：
 
 ```bash
+conda activate /data3/lsy/conda_envs/kv_cache
 cd cache_blend/vllm_blend
-pip install -e .
+python -m pip install -e . --no-deps --no-build-isolation
 cd ..
-pip install -r requirements.txt
 ```
 
-CacheBlend README 建议 `Python >= 3.9` 和 `CUDA >= 12.1`。在公共服务器上建议使用隔离环境，避免影响其他项目。
+当前验证通过的环境信息：
+
+```text
+Python 3.10.20
+torch 2.5.1+cu121
+xformers 0.0.28.post3
+transformers 4.41.2
+tokenizers 0.19.1
+pydantic 2.13.4
+vLLM fork: cache_blend/vllm_blend, editable install
+```
+
+若环境中缺少 `xformers`，可安装匹配当前 Torch 的 wheel：
+
+```bash
+/data3/lsy/conda_envs/kv_cache/bin/python -m pip install \
+  xformers==0.0.28.post3 --no-deps --only-binary=:all:
+```
+
+注意：重装或切换 Torch 后，需要重新编译 `cache_blend/vllm_blend`，否则 `vllm._C` 可能出现 ABI 符号错误。
 
 ## 运行敏感性实验
 
@@ -191,15 +231,39 @@ python compare_kv_sensitivity.py \
 - `--skip_7b`
 - `--shallow_layers`
 
-## Qwen2 CacheBlend smoke test 标准
+## CacheClip MVP smoke test 标准
 
-Qwen2 接入完成后，最小 smoke 需要满足：
+在 `cache_blend/` 目录下运行最小 smoke：
 
-- Qwen2/Qwen2.5 能跑普通 `llm.generate()`，不启用 CacheBlend 时输出正常。
-- `collect=True` 时每层能拿到 `self_attn.hack_kv`。
-- `check=True` 时能进入 `status=1/2` 分支，不报 shape/device 错。
+```bash
+export CUDA_VISIBLE_DEVICES=2
+export CACHECLIP_DEBUG=1
 
-当前 `Qwen2.5-0.5B` smoke 已通过，验证了 Qwen2 模型路径已经可以复用 CacheBlend 的 `old_kvs -> status=1/2 -> xformers fusion` 链路。
+/data3/lsy/conda_envs/kv_cache/bin/python \
+  example/cacheclip_generate_proxy_qwen.py \
+  --input-dir inputs \
+  --sample-start 1 \
+  --sample-end 1 \
+  --output-dir cacheclip_outputs/smoke_proxy \
+  --max-model-len 4096
+
+/data3/lsy/conda_envs/kv_cache/bin/python \
+  example/cacheclip_run_reuse_qwen.py \
+  --input-dir inputs \
+  --sample-start 1 \
+  --sample-end 1 \
+  --proxy-path cacheclip_outputs/smoke_proxy/proxy_records.pt \
+  --output-dir cacheclip_outputs/smoke_reuse \
+  --max-model-len 4096 \
+  --max-tokens 1
+```
+
+通过标准：
+
+- 小模型日志出现 `cacheclip proxy selector`，例如 `prefix_len=3535 topk_num=636`。
+- 大模型日志出现 `cacheclip reuse selector`，并且 `recompute_tokens` 与 proxy 产物一致。
+- check layer 日志出现 `cacheclip check_layer kv_merge`，且 `query_tokens == full_tokens`，说明 query 未被裁剪。
+- 非 check layer 日志出现 `cacheclip non_check_layer old_kv_direct`，说明直接复用该层 `old_kv`。
 
 ## 不纳入版本管理的内容
 

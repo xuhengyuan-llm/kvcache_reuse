@@ -1,4 +1,5 @@
 """Attention layer with xFormers and PagedAttention."""
+import os
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple, Type
 
@@ -17,6 +18,7 @@ from vllm.attention.ops.paged_attn import (PagedAttention,
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
+CACHECLIP_DEBUG = os.environ.get("CACHECLIP_DEBUG") == "1"
 
 
 class XFormersBackend(AttentionBackend):
@@ -197,29 +199,69 @@ class XFormersImpl(AttentionImpl):
 
         # Jiayi modified start
         # TODO(Jiayi): The following `view`s can be saved
-        if status in [1, 2]:
+        # xuhengyuan: L200 - L202，cacheclip reuse/check/direct-old-kv 路径都需要读取当前层独立 chunk prefill 得到的 old KV。
+        # TODO: MVP阶段实现为 status=1 在 check_layer 做 KV merge、status=3 在非 check_layer 直接使用 old_kv；并行加速时 old_kv 仍由 large_worker 本地持有，不新增跨模型 KV object。
+        if status in [1, 2, 3]:
             key_old = old_kv[0].view(-1, self.num_kv_heads, self.head_size)
             value_old = old_kv[1].view(-1, self.num_kv_heads, self.head_size)
         
         if status in [1]:
             last_len = cache_fuse_metadata['suffix_len']
             total_len = value.shape[0]
-            last_indices = [total_len-last_len+l for l in range(last_len)]
+            last_indices = torch.arange(total_len - last_len,
+                                        total_len,
+                                        device=query.device,
+                                        dtype=torch.long)
 
-            topk_num = int((total_len-last_len)*cache_fuse_metadata["recomp_ratio"])
-            temp_diff = torch.sum((value[:-last_len,:,:]-value_old[:-last_len,:,:])**2, dim=[1,2])
-            top_indices = torch.topk(temp_diff, k=topk_num).indices
-            
-            top_indices, _ = torch.sort(top_indices)
-            top_indices = torch.cat([top_indices,
-                                        torch.tensor(last_indices, device=top_indices.device)])
-            query = query[top_indices]
+            # xuhengyuan: L214 - L253，cacheclip 在 check_layer 进入 status=1 时生成或读取需要重算 KV 的 token 下标。
+            # TODO: MVP阶段实现为小模型离线生成 proxy_indices、大模型 check_layer 读取后做 KV merge；并行加速时此处需要接收 ProxyResult.recompute_indices，调用关系变为 controller -> large_worker -> xformers，不需要传递小模型 KV，需要新增 ProxyResult object。
+            cacheclip_mode = cache_fuse_metadata.get("cacheclip_mode")
+            if (cacheclip_mode == "reuse"
+                    and cache_fuse_metadata.get("use_proxy_indices")):
+                # xuhengyuan: L219 - L224，reuse 模式直接读取离线 proxy_indices，语义是 check_layer 需要重算新 KV 的 token 下标。
+                # TODO: MVP阶段实现为从文件加载后写入 metadata；并行加速时此处需要修改为从 ProxyResult.recompute_indices 写入 metadata。
+                top_indices = torch.as_tensor(
+                    cache_fuse_metadata["proxy_indices"],
+                    device=query.device,
+                    dtype=torch.long)
+                if CACHECLIP_DEBUG:
+                    logger.info("cacheclip reuse selector: total_len=%d "
+                                "suffix_len=%d recompute_tokens=%d",
+                                total_len, last_len, top_indices.numel())
+            elif cacheclip_mode == "proxy":
+                # xuhengyuan: L225 - L234，proxy 模式显式使用小模型自己的 value_new - value_old 差值算法生成重算 token 分数。
+                # TODO: MVP阶段实现为小模型脚本从 metadata 读取并保存；并行加速时此处需要修改为 small_worker 返回 ProxyResult.proxy_scores。
+                topk_num = int((total_len - last_len) *
+                               cache_fuse_metadata["recomp_ratio"])
+                temp_diff = torch.sum(
+                    (value[:-last_len, :, :] - value_old[:-last_len, :, :])**2,
+                    dim=[1, 2])
+                top_indices = torch.topk(temp_diff, k=topk_num).indices
+                cache_fuse_metadata["proxy_scores"] = temp_diff.detach().cpu()
+                if CACHECLIP_DEBUG:
+                    logger.info("cacheclip proxy selector: total_len=%d "
+                                "suffix_len=%d prefix_len=%d topk_num=%d",
+                                total_len, last_len, total_len - last_len,
+                                topk_num)
+            else:
+                # xuhengyuan: L235 - L243，fallback 保留旧 selector 逻辑，仅用于调试或对照，不作为 cacheclip 主流程。
+                # TODO: MVP阶段实现为兼容旧路径；并行加速时 cacheclip online path 不应进入该分支。
+                topk_num = int((total_len - last_len) *
+                               cache_fuse_metadata["recomp_ratio"])
+                temp_diff = torch.sum(
+                    (value[:-last_len, :, :] - value_old[:-last_len, :, :])**2,
+                    dim=[1, 2])
+                top_indices = torch.topk(temp_diff, k=topk_num).indices
+
+            # xuhengyuan: L245 - L249，统一排序、去重并强制保留 suffix/query token 为需要重算 KV 的 token。
+            # TODO: MVP阶段实现为每次 status=1 都在 backend 内补 suffix；并行加速时可改为 ProxyResult 在 controller 侧预先规范化，backend 仅做 device 转换。
+            top_indices = torch.unique(torch.cat([top_indices, last_indices]),
+                                       sorted=True)
             cache_fuse_metadata["imp_indices"] = top_indices
-            
-            #attn_bias = _make_partial_bias_gqa(cache_fuse_metadata, query.device, self.num_kv_heads, self.num_queries_per_kv)
-            attn_bias = LowerTriangularFromBottomRightMask()
-            cache_fuse_metadata["attn_bias"] = attn_bias
-            attn_metadata.prefill_metadata.attn_bias=None
+            if cacheclip_mode == "proxy":
+                # xuhengyuan: L250 - L253，proxy 模式把最终重算 token 下标写回 metadata，离线入口脚本负责保存到文件。
+                # TODO: MVP阶段实现为 metadata 字段传出；并行加速时此处需要改为 small_worker 构造 ProxyResult.recompute_indices。
+                cache_fuse_metadata["proxy_indices"] = top_indices.detach().cpu()
             
         #if status in [0] and cache_fuse_metadata["original_slot_mapping"]==None and cache_fuse_metadata['check']:
         #    cache_fuse_metadata["original_slot_mapping"] = attn_metadata.slot_mapping#.clone()
@@ -231,10 +273,17 @@ class XFormersImpl(AttentionImpl):
         # Jiayi: whether partial update or full update at check layer
         if status in [1]:
             imp_indices = cache_fuse_metadata["imp_indices"]
-            #key_old[imp_indices] = key[imp_indices]
-            #value_old[imp_indices] = value[imp_indices]
-            #key = key_old
-            #value = value_old
+            # xuhengyuan: L263 - L270，check_layer 对 proxy/diff 选出的 token 使用新 KV，其余 token 复用 old_kv；query 不裁剪，输出仍保持 full sequence。
+            # TODO: MVP阶段实现为先算 full K/V 再做 merge 验证语义；并行加速时此处需要改为只对 recompute_indices 做 K/V projection，调用关系变为 large_worker -> selective_qkv_projector -> xformers，需要新增 SelectiveKVProjector object。
+            key_old[imp_indices] = key[imp_indices]
+            value_old[imp_indices] = value[imp_indices]
+            key = key_old
+            value = value_old
+            if CACHECLIP_DEBUG:
+                logger.info("cacheclip check_layer kv_merge: full_tokens=%d "
+                            "recompute_tokens=%d query_tokens=%d",
+                            key.shape[0], imp_indices.numel(),
+                            query.shape[0])
             
         
         if status in [2]:
@@ -243,6 +292,16 @@ class XFormersImpl(AttentionImpl):
             value_old[imp_indices] = value
             key = key_old
             value = value_old
+
+        if status in [3]:
+            # xuhengyuan: L280 - L284，非 check_layer 在当前 MVP 中不做 diff/top-k，直接使用该层 old_kv 作为 attention K/V。
+            # TODO: MVP阶段实现为大模型非 check_layer 直接复用 large_old_kv；并行加速时若要恢复 CacheBlend 后续层 partial recompute，此处需要改为接收 LayerReusePolicy object。
+            key = key_old
+            value = value_old
+            if CACHECLIP_DEBUG:
+                logger.info("cacheclip non_check_layer old_kv_direct: "
+                            "full_tokens=%d query_tokens=%d", key.shape[0],
+                            query.shape[0])
         
         if kv_cache is not None:
             key_cache, value_cache = PagedAttention.split_kv_cache(
@@ -273,7 +332,9 @@ class XFormersImpl(AttentionImpl):
         
         
         # TODO(Jiayi): need to change num prefill tokens accordingly
-        if status in [1,2]:
+        # xuhengyuan: L315 - L328，只有旧 CacheBlend status=2 保留 partial sequence 形状；cacheclip status=1/3 都保持 full query/full output。
+        # TODO: MVP阶段实现为 status=1 check_layer 和 status=3 非 check_layer 均不裁剪 query；若后续恢复逐层 partial recompute，需要由 LayerReusePolicy 决定是否进入 status=2。
+        if status in [2]:
             num_prefill_tokens = attn_metadata.num_prefill_tokens
             num_decode_tokens = attn_metadata.num_decode_tokens
             output = torch.empty_like(query)
@@ -423,7 +484,9 @@ class XFormersImpl(AttentionImpl):
             key = key.unsqueeze(0)
             value = value.unsqueeze(0)
             
-            if status in [1,2]:
+            # xuhengyuan: L467 - L478，只有旧 partial status=2 使用专用 partial bias；cacheclip status=1/3 保持 full sequence attention bias。
+            # TODO: MVP阶段实现为 check_layer merge 和非 check_layer old_kv 复用都走普通 full causal mask；若恢复 CacheBlend 后续 partial recompute，此处继续仅让 status=2 使用 partial bias。
+            if status in [2]:
                 #import pdb
                 #pdb.set_trace()
                 out = xops.memory_efficient_attention_forward(

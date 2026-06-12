@@ -91,6 +91,27 @@ def get_model_and_tokenizer(model_path: str, device: str = "cuda", tokenizer_pat
     return model, tokenizer
 
 
+def get_model_input_device(model, fallback: str = "cuda"):
+    """Return the device where input_ids should live for sharded models."""
+    try:
+        input_embeddings = model.get_input_embeddings()
+        if input_embeddings is not None:
+            weight_device = input_embeddings.weight.device
+            if weight_device.type != "meta":
+                return weight_device
+    except Exception:
+        pass
+
+    device_map = getattr(model, "hf_device_map", None)
+    if isinstance(device_map, dict):
+        for key in ("model.embed_tokens", "transformer.wte", "embed_tokens", ""):
+            mapped = device_map.get(key)
+            if mapped is not None and mapped not in ("cpu", "disk"):
+                return torch.device(f"cuda:{mapped}" if isinstance(mapped, int) else mapped)
+
+    return torch.device(fallback)
+
+
 def get_kv_cache(model, input_ids: torch.Tensor) -> Tuple:
     """执行 prefill 并返回 KV cache"""
     with torch.no_grad():
@@ -1176,7 +1197,7 @@ def run_single_sample_experiment(
     model_0_5b, tokenizer_0_5b = get_model_and_tokenizer(model_0_5b_path, device)
     inputs_0_5b = tokenizer_0_5b(
         input_text, return_tensors="pt", max_length=max_length, truncation=True
-    ).to(device)
+    ).to(get_model_input_device(model_0_5b, device))
     input_ids_0_5b = inputs_0_5b["input_ids"]
     print(f"  输入 tokens: {input_ids_0_5b.shape[1]}")
     kv_0_5b = get_kv_cache(model_0_5b, input_ids_0_5b)
@@ -1206,7 +1227,7 @@ def run_single_sample_experiment(
         )
         inputs_7b = tokenizer_7b(
             input_text, return_tensors="pt", max_length=max_length, truncation=True
-        ).to(device)
+        ).to(get_model_input_device(model_7b, device))
         input_ids_7b = inputs_7b["input_ids"]
         print(f"  输入 tokens: {input_ids_7b.shape[1]}")
         kv_7b = get_kv_cache(model_7b, input_ids_7b)

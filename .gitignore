@@ -27,6 +27,7 @@ model/log/
 model/sensitivity_results/
 model/sensitivity_multi/
 model/kv_cache_storage/
+model/experiments/
 *.png
 *.pt
 *.pth
